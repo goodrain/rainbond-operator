@@ -1,0 +1,101 @@
+name: Stock operator native maintenance validation
+on:
+  push:
+    branches: [codex/stock-operator-613-maintenance]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: stock-operator-maintenance-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: ubuntu-24.04
+          - architecture: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      ARCHITECTURE: ${{ matrix.architecture }}
+      KUBECONFIG: /dev/null
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Guard public hosted native execution without a real cluster
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REPOSITORY" = goodrain/rainbond-operator ]
+          [ "$RUNNER_ENVIRONMENT" = github-hosted ]
+          case "$ARCHITECTURE:$(uname -m)" in amd64:x86_64|arm64:aarch64) ;; *) exit 1 ;; esac
+          mkdir -p "$RUNNER_TEMP/operator-evidence" "$RUNNER_TEMP/operator-anonymous"
+          printf '%s\n' '{"auths":{}}' > "$RUNNER_TEMP/operator-anonymous/config.json"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/operator-anonymous" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 1.27.4
+          cache: false
+      - name: Build vet and run only local fake and HTTP fixture regressions
+        run: |
+          set -euo pipefail
+          unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
+          go mod download
+          go build -mod=readonly ./...
+          go vet -mod=readonly ./...
+          GOPROXY=off go test -mod=readonly -count=1 -json -skip '^(TestNslookup|TestDatabasePreChecker)$' ./... > "$RUNNER_TEMP/operator-evidence/go-tests.jsonl"
+          CGO_ENABLED=0 GOOS=linux GOARCH="$ARCHITECTURE" go list -mod=readonly -deps -f '{{.ImportPath}}' main.go | LC_ALL=C sort > "$RUNNER_TEMP/operator-evidence/manager-packages.txt"
+          git diff --exit-code
+      - name: Build the actual native stock image without registry credentials
+        run: |
+          set -euo pipefail
+          docker build --platform "linux/$ARCHITECTURE" --progress plain --build-arg "TARGETARCH=$ARCHITECTURE" --build-arg GOPROXY=https://proxy.golang.org,direct --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "io.rainbond.operator-source-patch=6493b33557c30d25359aa87868fe99752a1551abecf28d556624361e643f92fb" -t operator-maintenance:local .
+          docker image inspect operator-maintenance:local > "$RUNNER_TEMP/operator-evidence/image-inspect.json"
+          container="$(docker create --entrypoint /bin/true operator-maintenance:local)"
+          docker cp "$container:/manager" "$RUNNER_TEMP/operator-evidence/manager"
+          docker rm --volumes "$container"
+          go version -m "$RUNNER_TEMP/operator-evidence/manager" > "$RUNNER_TEMP/operator-evidence/manager-buildinfo.txt"
+          docker run --rm --entrypoint sh operator-maintenance:local -c 'test -s /etc/ssl/certs/ca-certificates.crt && test -s /usr/share/zoneinfo/Asia/Shanghai && command -v htpasswd && apk info -v' > "$RUNNER_TEMP/operator-evidence/runtime-packages.txt"
+      - name: Preserve the whole image scan without suppressing any findings
+        run: |
+          set -euo pipefail
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$RUNNER_TEMP/operator-evidence:/evidence" docker.io/aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 image --platform "linux/$ARCHITECTURE" --image-src docker --scanners vuln --ignorefile /dev/null --format json --output /evidence/image-trivy-raw.json operator-maintenance:local
+      - name: Bind native source image config manager and production packages
+        shell: python3 {0}
+        run: |
+          import hashlib,json,os,pathlib,re,subprocess
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'operator-evidence'
+          arch=os.environ['ARCHITECTURE'];info=json.loads((root/'image-inspect.json').read_bytes())[0]
+          assert info['Architecture']==arch and info['Os']=='linux'
+          assert info['Config']['Labels']['org.opencontainers.image.revision']==os.environ['GITHUB_SHA']
+          binary=(root/'manager').read_bytes();assert binary[:6]==b'\x7fELF\x02\x01' and int.from_bytes(binary[18:20],'little')=={'amd64':62,'arm64':183}[arch]
+          assert (root/'manager-buildinfo.txt').read_text().splitlines()[0].endswith(': go1.27.4')
+          raw=json.loads((root/'image-trivy-raw.json').read_bytes());assert raw['Metadata']['ImageID']==info['Id']
+          packages=(root/'manager-packages.txt').read_bytes();selected=packages.decode().splitlines()
+          forbidden=[p for p in selected if re.match(r'github.com/docker/docker/(daemon|api/server|registry)(/|$)',p) or '/util/repositoryutil' in p]
+          assert not forbidden, 'new daemon or registry utility package needs source review'
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          findings=[{'target':r.get('Target'),**{k:v.get(k)for k in ['VulnerabilityID','PkgName','InstalledVersion','FixedVersion','Severity','Status','PrimaryURL']}}for r in raw.get('Results',[])for v in r.get('Vulnerabilities',[])if v.get('Severity')in ['HIGH','CRITICAL']]
+          record={'source_sha':os.environ['GITHUB_SHA'],'architecture':arch,'image_config_sha256':info['Id'],'manager_sha256':sha(binary),'manager_buildinfo_sha256':sha((root/'manager-buildinfo.txt').read_bytes()),'production_packages_sha256':sha(packages),'production_package_count':len(selected),'daemon_or_registry_utility_packages':forbidden,'raw_scan_sha256':sha((root/'image-trivy-raw.json').read_bytes()),'raw_high_critical':findings,'strict_image_scan_pass':not findings and not raw.get('Metadata',{}).get('OS',{}).get('EOSL'),'release_owner_applicability_review_pending':bool(findings),'formal_release':False,'deployed':False,'original_scan_severities_preserved':True}
+          (root/'source-image-binding.json').write_text(json.dumps(record,indent=2)+'\n')
+          print(json.dumps({'source_sha':record['source_sha'],'architecture':arch,'config':info['Id'],'manager':record['manager_sha256'],'HIGH_CRITICAL':len(findings),'formal_release':False}))
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stock-operator-native-${{ matrix.architecture }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/operator-evidence/
+          if-no-files-found: error
+          retention-days: 5
+      - name: Require strict image security or a subsequent exact release owner assessment
+        shell: python3 {0}
+        run: |
+          import json,os,pathlib
+          value=json.loads((pathlib.Path(os.environ['RUNNER_TEMP'])/'operator-evidence/source-image-binding.json').read_bytes())
+          if not value['strict_image_scan_pass']:
+              raise SystemExit('Raw image findings require exact release owner applicability review; no automatic security pass')

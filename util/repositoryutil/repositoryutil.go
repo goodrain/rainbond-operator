@@ -111,7 +111,7 @@ func LoginRepository(serverAddress, username, password string) error {
 	}
 
 	if err != nil || authConfig.Username == "" || authConfig.Password == "" {
-		logrus.Infof("First login failed [%+v], login insecure repository %s with username %s and password %s", err, serverAddress, authConfig.Username, authConfig.Password)
+		logrus.WithField("retry_transport", "insecure").Info("Registry login failed")
 		err = ConfigureAuthentication(authConfig, username, password)
 		if err != nil {
 			return errors.Wrap(err, "ConfigureAuthentication")
