@@ -8,7 +8,6 @@ import (
 	"github.com/goodrain/rainbond-operator/util/containerutil"
 	"net/http"
 	"runtime"
-	"strings"
 	"time"
 )
 
@@ -91,26 +90,22 @@ func GetDockerInfo() (info *DockerInfo, err error) {
 			Server:        server,
 		}, nil
 	}
-	cli, err := dclient.NewClientWithOpts(dclient.FromEnv)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*3)
+	defer cancel()
+	return getDockerInfo(ctx, dclient.FromEnv)
+}
+
+func getDockerInfo(ctx context.Context, opts ...dclient.Opt) (*DockerInfo, error) {
+	opts = append(opts, dclient.WithAPIVersionNegotiation())
+	cli, err := dclient.NewClientWithOpts(opts...)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*3)
-	defer cancel()
+	defer cli.Close()
 
 	sv, err := cli.ServerVersion(ctx)
 	if err != nil {
-		var apiVersion string
-		if strings.Contains(err.Error(), "Maximum supported API version is") {
-			msg := strings.Split(err.Error(), " ")
-			if len(msg) > 0 {
-				apiVersion = msg[len(msg)-1]
-				cli, err = dclient.NewClientWithOpts(dclient.WithVersion(apiVersion))
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
+		return nil, err
 	}
 	dInfo, err := cli.Info(ctx)
 	if err != nil {
@@ -132,7 +127,7 @@ func GetDockerInfo() (info *DockerInfo, err error) {
 		DockerRootDir:   dInfo.DockerRootDir,
 		Name:            dInfo.Name,
 	}
-	info = &DockerInfo{
+	info := &DockerInfo{
 		Server:        server,
 		ClientVersion: cli.ClientVersion(),
 	}
