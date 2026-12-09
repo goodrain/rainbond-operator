@@ -363,7 +363,11 @@ func getStorageRequest(env string, defSize int64) int64 {
 func imagePullSecrets(cpt *rainbondv1alpha1.RbdComponent, cluster *rainbondv1alpha1.RainbondCluster) []corev1.LocalObjectReference {
 	// pirority component does not support pulling images with credentials
 	if cpt.Spec.PriorityComponent {
-		return nil
+		// Bootstrap images can be public. Once an offline update mirrors a
+		// priority component into the configured hub, its pull needs hub auth.
+		if cluster.Spec.ImageHub == nil || cluster.Spec.ImageHub.Domain == "" || !strings.HasPrefix(cpt.Spec.Image, strings.TrimSuffix(cluster.Spec.ImageHub.Domain, "/")+"/") {
+			return nil
+		}
 	}
 	if cluster.Status.ImagePullSecret == nil {
 		return nil
