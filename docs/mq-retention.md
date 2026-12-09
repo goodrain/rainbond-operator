@@ -33,14 +33,21 @@ raw spec using `encoding/json.Marshal`, including unknown, zero, false and null
 fields. It does not hash a typed projection or normalize an image reference.
 Captured CR aliases may differ from the workload spelling; both remain intact.
 An image containing a full `@sha256` reference is supported without appending a
-repository or version. Duplicate/unknown JSON fields and malformed bindings fail
-closed. A bound component UID seen in a different namespace also fails closed.
+repository or version. Duplicate/unknown JSON fields, differently cased aliases such as `Namespace`
+or `Image`, and malformed bindings fail closed. Keys are accepted only in their
+exact eight canonical spellings; they are never normalized before acceptance. A bound component UID seen in a different namespace also fails closed.
 
 A valid binding requires the original component, Deployment and Service to exist,
 match their UIDs, and not be deleting. The Deployment must declare running
 replicas, a nonempty selector, and the named container with the exact image.
 Changed raw spec or missing resources cannot fall back to broker creation.
 Other namespaces with different component identities keep their normal path.
+
+The startup reconcile trigger also checks retention before writing any MQ
+metadata or spec. A malformed declaration cannot first modify the CR and rely
+on a later handler refusal. Normal startup triggers use metadata-only merge
+patches, preserving unknown and explicit empty spec fields; their ordinary
+version/time annotation behavior remains.
 
 When valid, the MQ handler returns no managed resources. The generic controller
 therefore performs no MQ Deployment/Service create, update, patch or delete,

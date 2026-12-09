@@ -50,13 +50,14 @@ func readMQRetention() (*mqRetention, error) {
 		return nil, refusal
 	}
 	seen := map[string]bool{}
+	allowed := map[string]bool{"schema_version": true, "namespace": true, "component_uid": true, "deployment_uid": true, "service_uid": true, "container_name": true, "image": true, "spec_sha256": true}
 	for scan.More() {
 		key, err := scan.Token()
 		if err != nil {
 			return nil, refusal
 		}
 		name, ok := key.(string)
-		if !ok || seen[name] {
+		if !ok || !allowed[name] || seen[name] {
 			return nil, refusal
 		}
 		seen[name] = true
@@ -155,4 +156,21 @@ func (m *mq) retainedDeployment(binding *mqRetention) (*appsv1.Deployment, error
 		return nil, fmt.Errorf("MQ retention Service is deleting or has another UID")
 	}
 	return deployment, nil
+}
+
+// MQRetentionProtectsStartup prevents metadata/spec trigger writes before the
+// handler can validate an explicitly retained MQ. Invalid declarations also
+// return an error so startup cannot write first and rely on a later refusal.
+func MQRetentionProtectsStartup(component *rainbond.RbdComponent) (bool, error) {
+	if component == nil || component.Name != MQName {
+		return false, nil
+	}
+	binding, err := readMQRetention()
+	if err != nil {
+		return true, err
+	}
+	if binding == nil {
+		return false, nil
+	}
+	return binding.Namespace == component.Namespace || binding.ComponentUID == string(component.UID), nil
 }

@@ -24,6 +24,7 @@ import (
 
 	"github.com/go-logr/logr"
 	apisixv2 "github.com/goodrain/rainbond-operator/api/v2"
+
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "github.com/go-sql-driver/mysql"
@@ -40,6 +41,7 @@ import (
 
 	rainbondiov1alpha1 "github.com/goodrain/rainbond-operator/api/v1alpha1"
 	"github.com/goodrain/rainbond-operator/controllers"
+	"github.com/goodrain/rainbond-operator/controllers/handler"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -199,6 +201,16 @@ func (r *rainbondClusterReconcileTrigger) triggerObjectReconcile(ctx context.Con
 		if err := r.Client.Get(ctx, key, current); err != nil {
 			return err
 		}
+		if component, ok := current.(*rainbondiov1alpha1.RbdComponent); ok {
+			protected, err := handler.MQRetentionProtectsStartup(component)
+			if err != nil {
+				return err
+			}
+			if protected {
+				return nil
+			}
+		}
+		original := current.DeepCopyObject().(client.Object)
 		annotations := current.GetAnnotations()
 		if annotations[operatorVersionAnnotation] == operatorVersion {
 			return nil
@@ -209,7 +221,7 @@ func (r *rainbondClusterReconcileTrigger) triggerObjectReconcile(ctx context.Con
 		annotations[operatorVersionAnnotation] = operatorVersion
 		annotations[operatorUpdateTimeAnnotation] = time.Now().Format(time.RFC3339)
 		current.SetAnnotations(annotations)
-		if err := r.Client.Update(ctx, current); err != nil {
+		if err := r.Client.Patch(ctx, current, client.MergeFrom(original)); err != nil {
 			return err
 		}
 		updated = true
