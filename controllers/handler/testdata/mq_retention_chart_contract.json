@@ -11,12 +11,15 @@
   },
   "component_metadata": {
     "annotations": {
-      "custom.example.test/retained": "original"
+      "custom.example.test/retained": "original",
+      "meta.helm.sh/release-name": "rainbond",
+      "meta.helm.sh/release-namespace": "rbd-system"
     },
     "finalizers": [
       "example.test/protect"
     ],
     "labels": {
+      "app.kubernetes.io/managed-by": "Helm",
       "custom-label": "keep",
       "name": "rbd-mq"
     },
