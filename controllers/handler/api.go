@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 
@@ -41,6 +42,7 @@ type api struct {
 
 	dataStorageRequest   int64
 	grdataStorageRequest int64
+	pvcParametersRWO     *pvcParameters
 }
 
 var _ ComponentHandler = &api{}
@@ -55,10 +57,14 @@ func NewAPI(ctx context.Context, client client.Client, component *rainbondv1alph
 		labels:               LabelsForRainbondComponent(component),
 		dataStorageRequest:   getStorageRequest("API_DATA_STORAGE_REQUEST", 1),
 		grdataStorageRequest: getStorageRequest("GRDATA_STORAGE_REQUEST", 20),
+		pvcParametersRWO:     storageClassNameFromLocalPath(),
 	}
 }
 
 func (a *api) Before() error {
+	if os.Getenv("OFFLINE_UPGRADE_ENABLED") == "true" && a.component.Spec.Replicas != nil && *a.component.Spec.Replicas > 1 && os.Getenv("OFFLINE_UPGRADE_PVC") == "" {
+		return fmt.Errorf("offline updates with multiple API replicas require an explicit shared PVC")
+	}
 	if !checksqllite.IsSQLLite() {
 		db, err := getDefaultDBInfo(a.ctx, a.client, a.cluster.Spec.RegionDatabase, a.component.Namespace, DBName)
 		if err != nil {
@@ -109,7 +115,7 @@ func (a *api) ListPods() ([]corev1.Pod, error) {
 }
 
 func (a *api) ResourcesCreateIfNotExists() []client.Object {
-	return []client.Object{
+	resources := []client.Object{
 		a.upstreamForExternalDomain(),
 		a.ingressForLangProxy(),
 		rbdDefaultUpstreamForTCP("rbd-api-api", 8443),
@@ -119,6 +125,17 @@ func (a *api) ResourcesCreateIfNotExists() []client.Object {
 		rbdDefaultUpstreamForTCP("rbd-api-websocket", 6060),
 		rbdDefaultRouteTemplateForTCP("rbd-api-websocket", 6060),
 	}
+	if os.Getenv("OFFLINE_UPGRADE_ENABLED") == "true" && os.Getenv("OFFLINE_UPGRADE_PVC") == "" {
+		params := a.pvcParametersRWO
+		if params == nil {
+			params = storageClassNameFromLocalPath()
+		}
+		if name := os.Getenv("OFFLINE_UPGRADE_STORAGE_CLASS"); name != "" {
+			params = &pvcParameters{storageClassName: name}
+		}
+		resources = append(resources, createPersistentVolumeClaimRWO(a.component.Namespace, "rbd-offline-packages", params, a.labels, getStorageRequest("OFFLINE_UPGRADE_STORAGE_REQUEST", 50)))
+	}
+	return resources
 }
 
 func (a *api) deployment() client.Object {
@@ -181,6 +198,20 @@ func (a *api) deployment() client.Object {
 		},
 	}
 
+	if os.Getenv("OFFLINE_UPGRADE_ENABLED") == "true" {
+		claim := rbdutil.GetenvDefault("OFFLINE_UPGRADE_PVC", "rbd-offline-packages")
+		volumes = append(volumes, corev1.Volume{Name: "offline-upgrades", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim}}})
+		volumeMounts = append(volumeMounts, corev1.VolumeMount{Name: "offline-upgrades", MountPath: "/offline-upgrades"})
+		envs = append(envs, corev1.EnvVar{Name: "OFFLINE_UPGRADE_ENABLED", Value: "true"}, corev1.EnvVar{Name: "OFFLINE_UPGRADE_ROOT", Value: "/offline-upgrades"}, corev1.EnvVar{Name: "OFFLINE_UPGRADE_PVC", Value: claim}, corev1.EnvVar{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}})
+		for _, name := range []string{"OFFLINE_UPGRADE_RUNNER_IMAGE", "OFFLINE_UPGRADE_REGISTRY"} {
+			if value := os.Getenv(name); value != "" {
+				envs = append(envs, corev1.EnvVar{Name: name, Value: value})
+			}
+		}
+		if os.Getenv("OFFLINE_UPGRADE_REGISTRY") == "" && a.cluster.Spec.ImageHub != nil {
+			envs = append(envs, corev1.EnvVar{Name: "OFFLINE_UPGRADE_REGISTRY", Value: path.Join(a.cluster.Spec.ImageHub.Domain, a.cluster.Spec.ImageHub.Namespace)})
+		}
+	}
 	args = mergeArgs(args, a.component.Spec.Args)
 	envs = mergeEnvs(envs, a.component.Spec.Env)
 	volumeMounts = mergeVolumeMounts(volumeMounts, a.component.Spec.VolumeMounts)
