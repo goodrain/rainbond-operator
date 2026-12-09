@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"fmt"
+
 	rainbondv1alpha1 "github.com/goodrain/rainbond-operator/api/v1alpha1"
 	"github.com/goodrain/rainbond-operator/util/commonutil"
 	appsv1 "k8s.io/api/apps/v1"
@@ -22,6 +23,7 @@ type mq struct {
 	cluster    *rainbondv1alpha1.RainbondCluster
 	labels     map[string]string
 	etcdSecret *corev1.Secret
+	retained   *appsv1.Deployment
 }
 
 var _ ComponentHandler = &mq{}
@@ -38,6 +40,18 @@ func NewMQ(ctx context.Context, client client.Client, component *rainbondv1alpha
 }
 
 func (m *mq) Before() error {
+	m.retained = nil
+	binding, err := readMQRetention()
+	if err != nil {
+		return err
+	}
+	if binding != nil && binding.ComponentUID == string(m.component.UID) && binding.Namespace != m.component.Namespace {
+		return fmt.Errorf("MQ retention namespace differs from the bound original component")
+	}
+	if binding != nil && binding.Namespace == m.component.Namespace {
+		m.retained, err = m.retainedDeployment(binding)
+		return err
+	}
 	secret, err := etcdSecret(m.ctx, m.client, m.cluster)
 	if err != nil {
 		return fmt.Errorf("failed to get etcd secret: %v", err)
@@ -47,6 +61,9 @@ func (m *mq) Before() error {
 }
 
 func (m *mq) Resources() []client.Object {
+	if m.retained != nil {
+		return nil
+	}
 	return []client.Object{
 		m.deployment(),
 		m.service(),
@@ -58,6 +75,17 @@ func (m *mq) After() error {
 }
 
 func (m *mq) ListPods() ([]corev1.Pod, error) {
+	if m.retained != nil {
+		selector, err := metav1.LabelSelectorAsSelector(m.retained.Spec.Selector)
+		if err != nil {
+			return nil, err
+		}
+		pods := &corev1.PodList{}
+		if err := m.client.List(m.ctx, pods, client.InNamespace(m.component.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+			return nil, err
+		}
+		return pods.Items, nil
+	}
 	return listPods(m.ctx, m.client, m.component.Namespace, m.labels)
 }
 
@@ -183,4 +211,13 @@ func (m *mq) service() client.Object {
 			Selector: m.labels,
 		},
 	}
+}
+
+// Replicas reports the retained workload's actual scale without applying CR defaults.
+func (m *mq) Replicas() *int32 {
+	if m.retained != nil && m.retained.Spec.Replicas != nil {
+		value := *m.retained.Spec.Replicas
+		return &value
+	}
+	return m.component.Spec.Replicas
 }
