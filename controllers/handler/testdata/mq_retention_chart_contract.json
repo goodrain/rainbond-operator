@@ -1,0 +1,79 @@
+{
+  "binding": {
+    "component_uid": "component-live-uid",
+    "container_name": "rbd-mq",
+    "deployment_uid": "deployment-live-uid",
+    "image": "legacy.example.test/team/rbd-mq:v6.12.0-release",
+    "namespace": "rbd-system",
+    "schema_version": 1,
+    "service_uid": "service-live-uid",
+    "spec_sha256": "9b990149107a2b0d867d092f1c56eb3eff2dd59c98752cfde787bc0d65c8e95b"
+  },
+  "component_metadata": {
+    "annotations": {
+      "custom.example.test/retained": "original",
+      "meta.helm.sh/release-name": "rainbond",
+      "meta.helm.sh/release-namespace": "rbd-system"
+    },
+    "finalizers": [
+      "example.test/protect"
+    ],
+    "labels": {
+      "app.kubernetes.io/managed-by": "Helm",
+      "custom-label": "keep",
+      "name": "rbd-mq"
+    },
+    "ownerReferences": [
+      {
+        "apiVersion": "example.test/v1",
+        "blockOwnerDeletion": true,
+        "controller": true,
+        "kind": "Installation",
+        "name": "original",
+        "uid": "owner-live-uid"
+      }
+    ]
+  },
+  "component_spec": {
+    "affinity": {
+      "nodeAffinity": {}
+    },
+    "args": [
+      "--custom=original"
+    ],
+    "env": [
+      {
+        "name": "CUSTOM",
+        "value": "keep & <state>"
+      }
+    ],
+    "image": "legacy.example.test/team/rbd-mq:v6.12.0-release",
+    "imagePullPolicy": "Never",
+    "priorityComponent": true,
+    "replicas": 3,
+    "resources": {
+      "requests": {
+        "cpu": "125m",
+        "memory": "300Mi"
+      }
+    },
+    "tolerations": [
+      {
+        "key": "dedicated",
+        "operator": "Exists"
+      }
+    ],
+    "volumeMounts": [
+      {
+        "mountPath": "/custom",
+        "name": "custom"
+      }
+    ],
+    "volumes": [
+      {
+        "emptyDir": {},
+        "name": "custom"
+      }
+    ]
+  }
+}
