@@ -182,7 +182,7 @@ func (w *worker) deployment() client.Object {
 					Labels: w.labels,
 				},
 				Spec: corev1.PodSpec{
-					TerminationGracePeriodSeconds: commonutil.Int64(0),
+					TerminationGracePeriodSeconds: commonutil.Int64(30),
 					ServiceAccountName:            rbdutil.GetenvDefault("SERVICE_ACCOUNT_NAME", "rainbond-operator"),
 					ImagePullSecrets:              imagePullSecrets(w.component, w.cluster),
 					Affinity:                      w.component.Spec.Affinity,
@@ -194,6 +194,19 @@ func (w *worker) deployment() client.Object {
 							Env:             env,
 							Args:            args,
 							VolumeMounts:    volumeMounts,
+							StartupProbe: &corev1.Probe{
+								Handler: corev1.Handler{
+									HTTPGet: &corev1.HTTPGetAction{
+										Path: "/worker/health",
+										Port: intstr.FromInt(6369),
+									},
+								},
+								InitialDelaySeconds: 5,
+								TimeoutSeconds:      5,
+								PeriodSeconds:       5,
+								SuccessThreshold:    1,
+								FailureThreshold:    60,
+							},
 							ReadinessProbe: &corev1.Probe{
 								Handler: corev1.Handler{
 									HTTPGet: &corev1.HTTPGetAction{

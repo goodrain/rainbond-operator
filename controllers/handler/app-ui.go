@@ -247,6 +247,20 @@ func (a *appui) deploymentForAppUI() client.Object {
 	volumes = mergeVolumes(volumes, a.component.Spec.Volumes)
 	resources := setDefaultResources(a.component.Spec.Resources)
 
+	// Keep existing Console Pod(s) serving until the candidate Pod pulls its image,
+	// passes startup/readiness checks, and is verified ready (MaxUnavailable=0).
+	// Recreate is intentionally avoided because stopping the old Console first
+	// locks out users immediately if the new image fails pull or startup.
+	maxUnavailable := intstr.FromInt(0)
+	maxSurge := intstr.FromInt(1)
+	strategy := appsv1.DeploymentStrategy{
+		Type: appsv1.RollingUpdateDeploymentStrategyType,
+		RollingUpdate: &appsv1.RollingUpdateDeployment{
+			MaxUnavailable: &maxUnavailable,
+			MaxSurge:       &maxSurge,
+		},
+	}
+
 	deploy := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      AppUIName,
@@ -255,6 +269,7 @@ func (a *appui) deploymentForAppUI() client.Object {
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: a.component.Spec.Replicas,
+			Strategy: strategy,
 			Selector: &metav1.LabelSelector{
 				MatchLabels: a.labels,
 			},
@@ -265,7 +280,7 @@ func (a *appui) deploymentForAppUI() client.Object {
 				},
 				Spec: corev1.PodSpec{
 					ImagePullSecrets:              imagePullSecrets(a.component, a.cluster),
-					TerminationGracePeriodSeconds: commonutil.Int64(0),
+					TerminationGracePeriodSeconds: commonutil.Int64(30),
 					HostAliases:                   hostsAliases(a.cluster),
 					Affinity:                      a.component.Spec.Affinity,
 					Containers: []corev1.Container{
@@ -275,6 +290,19 @@ func (a *appui) deploymentForAppUI() client.Object {
 							ImagePullPolicy: cpt.ImagePullPolicy(),
 							Env:             envs,
 							VolumeMounts:    volumeMounts,
+							StartupProbe: &corev1.Probe{
+								Handler: corev1.Handler{
+									HTTPGet: &corev1.HTTPGetAction{
+										Path: "/console/config/info",
+										Port: intstr.FromInt(7070),
+									},
+								},
+								InitialDelaySeconds: 5,
+								TimeoutSeconds:      5,
+								PeriodSeconds:       5,
+								SuccessThreshold:    1,
+								FailureThreshold:    60,
+							},
 							ReadinessProbe: &corev1.Probe{
 								Handler: corev1.Handler{
 									HTTPGet: &corev1.HTTPGetAction{
