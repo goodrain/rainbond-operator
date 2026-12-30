@@ -26,6 +26,7 @@ func newAppUIHandlerForTest(k8sClient client.Client) *appui {
 		Spec: rainbondv1alpha1.RainbondClusterSpec{
 			SuffixHTTPHost: "example.com",
 			ImageHub:       &rainbondv1alpha1.ImageHub{Domain: "example.com"},
+			NodesForChaos:  []*rainbondv1alpha1.K8sNode{{Name: "node-1"}},
 		},
 	}
 	return &appui{
@@ -191,5 +192,94 @@ func TestRandomSecretKeyIsUnique(t *testing.T) {
 	}
 	if a == b {
 		t.Fatalf("expected two random keys to differ, both were %q", a)
+	}
+}
+
+func TestAppUIDeploymentUpgradeSafetySettings(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		isSQLite string
+		replicas int32
+	}{
+		{name: "sqlite single replica keeps old instance alive via MaxUnavailable=0", isSQLite: "true", replicas: 1},
+		{name: "mysql single replica keeps old instance alive via MaxUnavailable=0", isSQLite: "", replicas: 1},
+		{name: "mysql multi-replica keeps old instances alive via MaxUnavailable=0", isSQLite: "", replicas: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("IS_SQLLITE", tc.isSQLite)
+			handler := newAppUIHandlerForTest(nil)
+			if tc.isSQLite == "" {
+				handler.db = &rainbondv1alpha1.Database{Host: "127.0.0.1", Port: 3306, Username: "root", Name: "console"}
+			}
+			r := tc.replicas
+			handler.component.Spec.Replicas = &r
+			deploy := handler.deploymentForAppUI().(*appsv1.Deployment)
+
+			if deploy.Spec.Strategy.Type != appsv1.RollingUpdateDeploymentStrategyType {
+				t.Fatalf("expected RollingUpdate strategy (never stop old Console before new is ready), got %q", deploy.Spec.Strategy.Type)
+			}
+			if deploy.Spec.Strategy.RollingUpdate == nil ||
+				deploy.Spec.Strategy.RollingUpdate.MaxUnavailable == nil ||
+				deploy.Spec.Strategy.RollingUpdate.MaxUnavailable.IntVal != 0 ||
+				deploy.Spec.Strategy.RollingUpdate.MaxSurge == nil ||
+				deploy.Spec.Strategy.RollingUpdate.MaxSurge.IntVal != 1 {
+				t.Fatalf("expected MaxUnavailable=0, MaxSurge=1, got %#v", deploy.Spec.Strategy.RollingUpdate)
+			}
+			if deploy.Spec.Template.Spec.TerminationGracePeriodSeconds == nil || *deploy.Spec.Template.Spec.TerminationGracePeriodSeconds != 30 {
+				t.Fatalf("expected 30s termination grace period, got %v", deploy.Spec.Template.Spec.TerminationGracePeriodSeconds)
+			}
+			probe := deploy.Spec.Template.Spec.Containers[0].StartupProbe
+			if probe == nil || probe.HTTPGet == nil || probe.HTTPGet.Path != "/console/config/info" || probe.FailureThreshold != 60 {
+				t.Fatalf("expected StartupProbe on /console/config/info with FailureThreshold=60, got %#v", probe)
+			}
+		})
+	}
+}
+
+func TestWorkerAndChaosUpgradeSafetySettings(t *testing.T) {
+	t.Setenv("IS_SQLLITE", "true")
+	cluster := &rainbondv1alpha1.RainbondCluster{
+		Spec: rainbondv1alpha1.RainbondClusterSpec{
+			SuffixHTTPHost: "example.com",
+			ImageHub:       &rainbondv1alpha1.ImageHub{Domain: "example.com"},
+			NodesForChaos:  []*rainbondv1alpha1.K8sNode{{Name: "node-1"}},
+		},
+	}
+
+	wComp := &rainbondv1alpha1.RbdComponent{
+		ObjectMeta: metav1.ObjectMeta{Name: WorkerName, Namespace: "rbd-system"},
+		Spec:       rainbondv1alpha1.RbdComponentSpec{Image: "example.com/rbd-worker:test"},
+	}
+	wHandler := &worker{
+		ctx:       context.Background(),
+		component: wComp,
+		cluster:   cluster,
+		labels:    LabelsForRainbondComponent(wComp),
+		storageRequest: 1,
+	}
+	wDeploy := wHandler.deployment().(*appsv1.Deployment)
+	if wDeploy.Spec.Template.Spec.TerminationGracePeriodSeconds == nil || *wDeploy.Spec.Template.Spec.TerminationGracePeriodSeconds != 30 {
+		t.Fatalf("expected worker 30s grace period, got %v", wDeploy.Spec.Template.Spec.TerminationGracePeriodSeconds)
+	}
+	if wDeploy.Spec.Template.Spec.Containers[0].StartupProbe == nil || wDeploy.Spec.Template.Spec.Containers[0].StartupProbe.HTTPGet.Path != "/worker/health" {
+		t.Fatalf("expected worker StartupProbe on /worker/health")
+	}
+
+	cComp := &rainbondv1alpha1.RbdComponent{
+		ObjectMeta: metav1.ObjectMeta{Name: ChaosName, Namespace: "rbd-system"},
+		Spec:       rainbondv1alpha1.RbdComponentSpec{Image: "example.com/rbd-chaos:test"},
+	}
+	cHandler := &chaos{
+		ctx:       context.Background(),
+		component: cComp,
+		cluster:   cluster,
+		labels:    LabelsForRainbondComponent(cComp),
+	}
+	cDS := cHandler.deployment().(*appsv1.DaemonSet)
+	if cDS.Spec.Template.Spec.TerminationGracePeriodSeconds == nil || *cDS.Spec.Template.Spec.TerminationGracePeriodSeconds != 30 {
+		t.Fatalf("expected chaos 30s grace period, got %v", cDS.Spec.Template.Spec.TerminationGracePeriodSeconds)
+	}
+	if cDS.Spec.Template.Spec.Containers[0].StartupProbe == nil || cDS.Spec.Template.Spec.Containers[0].StartupProbe.HTTPGet.Path != "/v2/builder/health" {
+		t.Fatalf("expected chaos StartupProbe on /v2/builder/health")
 	}
 }
